@@ -15,7 +15,7 @@ def sim(a, b):
 # load dataset
 # -----------------------------------
 
-df = pd.read_csv("fodors.csv")
+df = pd.read_csv("fodors.csv")   # change file here for amazon / dblp / walmart
 
 rows = []
 
@@ -51,7 +51,7 @@ for c in clusters:
             ])
 
 # -----------------------------------
-# harder negatives
+# hard negatives
 # -----------------------------------
 
 num_positive = len(rows)
@@ -90,7 +90,7 @@ pairs_df = pd.DataFrame(rows, columns=[
 ])
 
 # -----------------------------------
-# train ML
+# train ML scoring
 # -----------------------------------
 
 X = pairs_df[['name_sim','address_sim','city_sim','phone_sim','cat_sim']]
@@ -100,14 +100,14 @@ X_train, _, y_train, _ = train_test_split(
     X, y, test_size=0.2, random_state=42
 )
 
-model = LogisticRegression()
+model = LogisticRegression(max_iter=1000)
 
 model.fit(X_train, y_train)
 
 pairs_df['score'] = model.predict_proba(X)[:,1]
 
 # -----------------------------------
-# Baseline = weaker K
+# baseline
 # -----------------------------------
 
 pairs_df = pairs_df.sort_values(by='score', ascending=False).copy()
@@ -115,11 +115,10 @@ pairs_df = pairs_df.sort_values(by='score', ascending=False).copy()
 pairs_df['baseline_score'] = pairs_df['score']
 
 # -----------------------------------
-# Static fairness
+# static fairness baseline
 # -----------------------------------
 
 group_counter = {}
-
 static_scores = []
 
 for _, row in pairs_df.iterrows():
@@ -136,19 +135,24 @@ for _, row in pairs_df.iterrows():
 pairs_df['static_score'] = static_scores
 
 # -----------------------------------
-# Adaptive fairness
-# dynamic penalty + minority reward
+# Adaptive Fair-EM (paper-consistent)
+# lambda_t = lambda0(1 + beta H_hat + gamma D_t)
 # -----------------------------------
 
 distribution = pairs_df['group'].value_counts(normalize=True)
 
-entropy = -np.sum(distribution * np.log(distribution))
+H = -np.sum(distribution * np.log(distribution))
+Hmax = np.log(len(distribution))
+H_hat = H / Hmax
 
-full_dist = distribution
+lambda0 = 0.06
+beta = 0.7
+gamma = 0.4
 
 remaining = pairs_df.copy()
-
 selected_rows = []
+
+prev_dist = distribution.copy()
 
 K = min(100, len(pairs_df))
 
@@ -157,7 +161,7 @@ for step in range(K):
     current_groups = [r['group'] for r in selected_rows]
 
     if len(current_groups) == 0:
-        current_dist = {}
+        current_dist = pd.Series(dtype=float)
     else:
         current_dist = pd.Series(current_groups).value_counts(normalize=True)
 
@@ -169,13 +173,17 @@ for step in range(K):
         g = row['group']
 
         observed = current_dist.get(g, 0.01)
-        target = full_dist.get(g, 0.01)
+        target = distribution.get(g, 0.01)
 
-        skew = min(abs(np.log(observed / target)), 1.2)
+        skew = abs(np.log(observed / target))
 
-        lambda_t = 0.06 * (1 + 0.3 * entropy)
+        # drift signal
+        prev = prev_dist.get(g, 0.01)
+        drift = observed * np.log((observed + 1e-8)/(prev + 1e-8))
 
-        reward = 0.03 if observed < target else 0
+        lambda_t = lambda0 * (1 + beta * H_hat + gamma * drift)
+
+        reward = 0.04 if observed < target else 0
 
         adjusted = row['score'] - lambda_t * skew + reward
 
@@ -184,6 +192,10 @@ for step in range(K):
             best_idx = idx
 
     selected_rows.append(remaining.loc[best_idx])
+
+    # update drift memory
+    temp_groups = [r['group'] for r in selected_rows]
+    prev_dist = pd.Series(temp_groups).value_counts(normalize=True)
 
     remaining = remaining.drop(best_idx)
 
@@ -222,13 +234,14 @@ def evaluate(df,col,name,K):
 # -----------------------------------
 
 print("\n==============================")
-print("Big Conference Final Results")
+print("Adaptive Fair-EM Final Results")
 print("==============================")
 
 evaluate(pairs_df,'baseline_score','Baseline',70)
 evaluate(pairs_df,'static_score','Static Fairness',85)
 
-# adaptive
+# adaptive evaluation
+
 eps = 1e-2
 full_dist_ad = pairs_df['group'].value_counts(normalize=True)
 top_dist_ad = adaptive_df['group'].value_counts(normalize=True)
@@ -244,3 +257,4 @@ print("\nAdaptive Fairness")
 print(f"Accuracy              : {adaptive_df['label'].mean():.4f}")
 print(f"Min-Max Skew          : {max(skews):.4f}")
 print(f"Average Absolute Skew : {np.mean(skews):.4f}")
+
